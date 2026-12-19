@@ -1,0 +1,9 @@
+bin/
+build/
+dist/
+.gradle/
+.settings/
+.idea/
+.classpath
+.project
+.DS_Store

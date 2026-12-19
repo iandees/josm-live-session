@@ -1,0 +1,53 @@
+plugins {
+  id 'org.openstreetmap.josm' version '0.8.2'
+  id 'java'
+}
+
+apply from: 'gradle/version-functions.gradle'
+
+java {
+  // java.net.http (the WebSocket client) needs 11.
+  sourceCompatibility = JavaVersion.VERSION_11
+  targetCompatibility = JavaVersion.VERSION_11
+}
+version = getVersionName()
+
+repositories {
+  mavenCentral()
+}
+
+dependencies {
+  testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+  testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+  useJUnitPlatform()
+}
+
+sourceSets {
+  main {
+    resources {
+      srcDirs = ["$projectDir"]
+      include 'images/**'
+      include 'README.md'
+    }
+  }
+}
+
+base {
+  archivesName = 'live-session'
+}
+
+josm {
+  debugPort = 4140
+}
+
+tasks.withType(JavaCompile) {
+  options.encoding = 'UTF-8'
+  options.compilerArgs << '-Xlint:deprecation'
+}
+
+tasks.withType(Javadoc) {
+  failOnError false
+}
