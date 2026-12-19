@@ -56,7 +56,8 @@ final class LiveActions {
     /** Joins a session from a pasted link. */
     static final class Join extends SessionAction {
         Join() {
-            super(tr("Join Live Session…"), null, tr("Join a live session someone shared with you"), "join");
+            // Side buttons need an icon.
+            super(tr("Join Live Session…"), "openlocation", tr("Join a live session someone shared with you"), "join");
         }
 
         @Override
