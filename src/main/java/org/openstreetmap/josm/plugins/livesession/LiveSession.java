@@ -61,12 +61,19 @@ public final class LiveSession implements LiveConnection.Handler {
     private static LiveSession current;
     private static String pluginVersion = "dev";
 
-    /** The session's link. */
-    public final SessionLink link;
+    /** Chat: a burst of this many messages, then one every {@link #CHAT_REFILL_MS}. */
+    private static final int CHAT_BURST = 5;
+    private static final long CHAT_REFILL_MS = 2000;
+    /** How long to wait for the new host to show up before leaving anyway. */
+    private static final int HANDOVER_TIMEOUT_MS = 3000;
+
+    /** The session's link. It carries the passcode when there is one, so never show or log it whole. */
+    public volatile SessionLink link;
     /** Set when this JOSM started the session; lets it end the session for everyone. */
     public final String hostToken;
     public final LiveState state = new LiveState();
     private final String key = randomKey();
+    private final UploadWatcher uploads = new UploadWatcher();
     private final LiveConnection connection;
     private LiveConnection.Status status = LiveConnection.Status.CONNECTING;
     private LiveLayer layer;
@@ -81,6 +88,15 @@ public final class LiveSession implements LiveConnection.Handler {
     private boolean pointerDirty;
     private long lastCursorSent;
     private String following;
+    /** Edit frames waiting to go out, a few a second, so the server's rate limit is never hit. */
+    private final java.util.ArrayDeque<String> outbox = new java.util.ArrayDeque<>();
+    private double chatTokens = CHAT_BURST;
+    private long chatRefilled = System.currentTimeMillis();
+    private boolean askingPasscode;
+    private int nextDrawing = 1;
+    private boolean fitted;
+    /** The peer we asked to take over, while we wait to see them become a host. */
+    private String handoverTo;
 
     private MapView attachedTo;
     private final MouseAdapter mouse = new MouseAdapter() {
@@ -151,9 +167,11 @@ public final class LiveSession implements LiveConnection.Handler {
                 String hostToken = body.getString("hostToken", null);
                 GuiHelper.runInEDT(() -> {
                     open(link, hostToken);
-                    ClipboardUtils.copyString(link.viewUrl());
+                    // The link carries the passcode, so whoever gets it can join.
+                    ClipboardUtils.copyString(link.shareUrl());
                     new Notification(tr("Live session started. The link is copied: share it so others can watch "
-                            + "and join.")).setIcon(JOptionPane.INFORMATION_MESSAGE).show();
+                            + "and join. It includes the session''s passcode, so only share it with people you "
+                            + "want in.")).setIcon(JOptionPane.INFORMATION_MESSAGE).show();
                 });
             } catch (IOException | RuntimeException e) {
                 Logging.warn(e);
@@ -211,6 +229,7 @@ public final class LiveSession implements LiveConnection.Handler {
                 DatasetEventManager.FireMode.IN_EDT_CONSOLIDATED);
         MainApplication.getLayerManager().addActiveLayerChangeListener(s.activeLayerListener);
         s.attachMap();
+        s.uploads.register();
         s.tick.start();
         s.connection.start();
         fire(s, LiveState.Change.ALL);
@@ -218,6 +237,7 @@ public final class LiveSession implements LiveConnection.Handler {
 
     private void shutdown() {
         tick.stop();
+        uploads.unregister();
         connection.close();
         DatasetEventManager.getInstance().removeDatasetListener(dataListener);
         MainApplication.getLayerManager().removeActiveLayerChangeListener(activeLayerListener);
@@ -259,7 +279,7 @@ public final class LiveSession implements LiveConnection.Handler {
 
     private String hello() {
         UserIdentityManager im = UserIdentityManager.getInstance();
-        return Protocol.hello(displayName(), clientName(), key, hostToken,
+        return Protocol.hello(displayName(), clientName(), key, hostToken, link.passcode,
                 im.isFullyIdentified() ? im.getUserId() : 0, im.isFullyIdentified() ? im.getUserName() : null);
     }
 
@@ -276,14 +296,61 @@ public final class LiveSession implements LiveConnection.Handler {
                     leave(false);
                     return;
                 case NOT_FOUND:
-                    new Notification(tr("That live session does not exist or has ended."))
-                            .setIcon(JOptionPane.WARNING_MESSAGE).show();
-                    leave(false);
+                    refused(tr("That live session does not exist or has ended."));
+                    return;
+                case REMOVED:
+                    refused(tr("The host removed you from the live session."));
+                    return;
+                case LOCKED:
+                    refused(tr("That live session is locked: the host is not letting new people in."));
+                    return;
+                case FULL:
+                    refused(tr("That live session is full."));
+                    return;
+                case TOO_FAST:
+                    refused(tr("The live session server cut the connection because too much was being sent."));
+                    return;
+                case PASSCODE:
+                    askForPasscode();
                     return;
                 default:
                     fire(this, LiveState.Change.PEOPLE);
             }
         });
+    }
+
+    /** Tells the user why the session is over and leaves it. */
+    private void refused(String why) {
+        new Notification(why).setIcon(JOptionPane.WARNING_MESSAGE).show();
+        leave(false);
+    }
+
+    /** Asks for the passcode and tries again, or gives up if the user doesn't have one. */
+    private void askForPasscode() {
+        if (askingPasscode) {
+            return;
+        }
+        askingPasscode = true;
+        try {
+            boolean wrong = link.passcode != null;
+            javax.swing.JPasswordField field = new javax.swing.JPasswordField(16);
+            int answer = JOptionPane.showConfirmDialog(MainApplication.getMainFrame(), new Object[] {
+                wrong ? tr("That passcode didn''t work. Try again:")
+                        : tr("This live session is private. Enter its passcode:"), field},
+                    tr("Live Session Passcode"), JOptionPane.OK_CANCEL_OPTION, JOptionPane.QUESTION_MESSAGE);
+            String entered = new String(field.getPassword()).strip();
+            if (current != this) {
+                return;
+            }
+            if (answer == JOptionPane.OK_OPTION && !entered.isEmpty()) {
+                link = link.withPasscode(entered);
+                connection.reconnect();
+            } else {
+                leave(false);
+            }
+        } finally {
+            askingPasscode = false;
+        }
     }
 
     @Override
@@ -302,7 +369,13 @@ public final class LiveSession implements LiveConnection.Handler {
                 // The server keeps what was published before a reconnect, but this replaces it
                 // with the truth.
                 published = EditFeatures.collect(editDataSet());
-                Protocol.editsReset(new ArrayList<>(published.values())).forEach(connection::send);
+                outbox.clear();
+                outbox.addAll(Protocol.editsReset(new ArrayList<>(published.values())));
+                if (!fitted && hostToken == null) {
+                    // Someone joining sees what the session is looking at, once.
+                    fitted = true;
+                    fitToSession();
+                }
                 editsDirty = false;
                 lastView = "";
                 lastSelection = "";
@@ -311,6 +384,14 @@ public final class LiveSession implements LiveConnection.Handler {
                 Bounds b = state.views.get(following);
                 if (b != null && MainApplication.getMap() != null) {
                     MainApplication.getMap().mapView.zoomTo(b);
+                }
+            }
+            if (handoverTo != null) {
+                LiveState.Peer successor = state.peers.get(handoverTo);
+                if (successor != null && successor.host) {
+                    // They are a host now: the session carries on without us.
+                    leave(false);
+                    return;
                 }
             }
             if (change == LiveState.Change.ENDED) {
@@ -354,6 +435,11 @@ public final class LiveSession implements LiveConnection.Handler {
             return;
         }
         sendPointer();
+        // One edit frame per tick: 10 a second, under the server's limit for everything but cursors and chat.
+        String frame = outbox.poll();
+        if (frame != null) {
+            connection.send(frame);
+        }
         if (ticks % 3 == 0) {
             sendView();
             sendSelection();
@@ -413,10 +499,21 @@ public final class LiveSession implements LiveConnection.Handler {
         if (patch.isEmpty()) {
             return;
         }
+        // An upload shows up as the set of unuploaded edits shrinking: announce it, then send the new set.
+        UploadWatcher.Announcement uploaded = uploads.finished(published.size(), now.size(),
+                System.currentTimeMillis());
         if (patch.put.size() + patch.del.size() > now.size()) {
-            Protocol.editsReset(new ArrayList<>(now.values())).forEach(connection::send);
+            // A whole new set supersedes whatever was still waiting.
+            outbox.clear();
+            if (uploaded != null) {
+                outbox.add(Protocol.uploaded(uploaded.changeset, uploaded.count));
+            }
+            outbox.addAll(Protocol.editsReset(new ArrayList<>(now.values())));
         } else {
-            Protocol.editsPatch(patch).forEach(connection::send);
+            if (uploaded != null) {
+                outbox.add(Protocol.uploaded(uploaded.changeset, uploaded.count));
+            }
+            outbox.addAll(Protocol.editsPatch(patch));
         }
         published = now;
     }
@@ -427,23 +524,263 @@ public final class LiveSession implements LiveConnection.Handler {
 
     // ---- chat and following ----
 
-    /** Sends a chat message, pinned to the pointer's place when {@code pin} is set. */
-    public void sendChat(String text, boolean pin) {
+    /**
+     * Sends a chat message. The server allows a burst of five, then one every two seconds, and drops
+     * the rest, so this keeps the same count and returns {@code false} (sending nothing) when it is
+     * too soon.
+     */
+    public boolean sendChat(String text) {
         String t = text.strip();
         if (t.isEmpty()) {
-            return;
+            return false;
         }
+        long now = System.currentTimeMillis();
+        chatTokens = Math.min(CHAT_BURST, chatTokens + (now - chatRefilled) / (double) CHAT_REFILL_MS);
+        chatRefilled = now;
+        if (chatTokens < 1) {
+            return false;
+        }
+        chatTokens -= 1;
         if (t.length() > 1000) {
             t = t.substring(0, 1000);
         }
-        LatLon at = null;
-        if (pin) {
-            at = pointer;
-            if (at == null && attachedTo != null) {
-                at = attachedTo.getRealBounds().getCenter();
+        connection.send(Protocol.chat(t));
+        return true;
+    }
+
+    // ---- sketches and photos ----
+
+    /** Draws a stroke, arrow or pin (with a label) for everyone, in this person's colour. */
+    public void sketch(String kind, List<LatLon> coords, String label) {
+        if (state.self == null || coords.isEmpty()) {
+            return;
+        }
+        // Ids are d-<own peer id>-<number>; carry on after the highest one the server already has.
+        String prefix = "d-" + state.self + "-";
+        int highest = 0;
+        for (String id : state.drawings.keySet()) {
+            if (id.startsWith(prefix)) {
+                try {
+                    highest = Math.max(highest, Integer.parseInt(id.substring(prefix.length())));
+                } catch (NumberFormatException e) {
+                    // Not ours to number.
+                }
             }
         }
-        connection.send(Protocol.chat(t, at));
+        nextDrawing = Math.max(nextDrawing, highest + 1);
+        java.awt.Color c = state.colorOf(state.self);
+        String hex = String.format("#%02x%02x%02x", c.getRed(), c.getGreen(), c.getBlue());
+        connection.send(Protocol.drawAdd(prefix + nextDrawing++, kind, coords, hex, 3, label));
+    }
+
+    /** Removes the last sketch this person drew. */
+    public boolean undoSketch() {
+        String last = null;
+        for (LiveState.Drawing d : state.drawings.values()) {
+            if (state.self != null && state.self.equals(d.from)) {
+                last = d.id;
+            }
+        }
+        if (last == null) {
+            return false;
+        }
+        connection.send(Protocol.drawRemove(last));
+        return true;
+    }
+
+    /** Removes one sketch (your own, or any if you are a host). */
+    public void removeDrawing(String id) {
+        connection.send(Protocol.drawRemove(id));
+    }
+
+    /** Clears this person's sketches, or (a host only) everyone's. */
+    public void clearSketches(boolean mine) {
+        connection.send(Protocol.drawClear(mine));
+    }
+
+    /** Removes a photo (your own, or any if you are a host). */
+    public void removePhoto(String id) {
+        connection.send(Protocol.photoRemove(id));
+    }
+
+    /** Whether this person may remove something someone else made: only a host. */
+    public boolean mayRemove(String ownerPeerId) {
+        return state.selfIsHost() || (state.self != null && state.self.equals(ownerPeerId));
+    }
+
+    // ---- host controls ----
+
+    /** Disconnects someone; they may come back. */
+    public void kick(String peerId) {
+        connection.send(Protocol.hostAction("kick", peerId));
+    }
+
+    /** Removes someone for good, with everything they shared. */
+    public void ban(String peerId) {
+        connection.send(Protocol.hostAction("ban", peerId));
+    }
+
+    /** Makes someone else a host, so the session can carry on without us. */
+    public void promote(String peerId) {
+        connection.send(Protocol.hostAction("promote", peerId));
+    }
+
+    /** Takes a host's controls away (only the owner may). */
+    public void demote(String peerId) {
+        connection.send(Protocol.hostAction("demote", peerId));
+    }
+
+    /** Locks the session to newcomers, or unlocks it. */
+    public void setLocked(boolean locked) {
+        connection.send(Protocol.lock(locked));
+    }
+
+    /**
+     * Makes {@code peerId} a host and then leaves, so the session carries on without us. Leaves once
+     * they show up as a host, or after a few seconds if they don't.
+     */
+    public void handOverTo(String peerId) {
+        LiveState.Peer p = state.peers.get(peerId);
+        if (p != null && p.host) {
+            leave(false);
+            return;
+        }
+        handoverTo = peerId;
+        promote(peerId);
+        Timer fallback = new Timer(HANDOVER_TIMEOUT_MS, e -> {
+            if (current == this && peerId.equals(handoverTo)) {
+                leave(false);
+            }
+        });
+        fallback.setRepeats(false);
+        fallback.start();
+    }
+
+    /** Ends the session for everyone: the host's say-so over the socket, or the token over HTTP. */
+    public void endForEveryone() {
+        if (hostToken != null) {
+            leave(true);
+        } else {
+            // The server answers with session.end, which leaves.
+            connection.send(Protocol.end());
+            Timer fallback = new Timer(HANDOVER_TIMEOUT_MS, e -> {
+                if (current == this) {
+                    leave(false);
+                }
+            });
+            fallback.setRepeats(false);
+            fallback.start();
+        }
+    }
+
+    /** Shows a photo in a window, or in the browser if Java can't decode it. */
+    public void showPhoto(LiveState.Photo photo) {
+        String url = link.photoUrl(photo.id, false);
+        String who = state.nameOf(photo.from);
+        MainApplication.worker.submit(() -> {
+            java.awt.image.BufferedImage image = null;
+            try {
+                java.net.http.HttpResponse<byte[]> r = http().send(
+                        java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                                .timeout(Duration.ofSeconds(30)).build(),
+                        java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+                if (r.statusCode() == 200) {
+                    image = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(r.body()));
+                }
+            } catch (java.io.IOException | RuntimeException e) {
+                Logging.warn(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            java.awt.image.BufferedImage shown = image;
+            javax.swing.SwingUtilities.invokeLater(() -> {
+                if (shown == null) {
+                    // WebP, or a failed download: let the browser have a go.
+                    org.openstreetmap.josm.tools.OpenBrowser.displayUrl(url);
+                    return;
+                }
+                java.awt.Dimension screen = java.awt.Toolkit.getDefaultToolkit().getScreenSize();
+                double scale = Math.min(1.0, Math.min(screen.width * 0.7 / shown.getWidth(),
+                        screen.height * 0.7 / shown.getHeight()));
+                java.awt.Image scaled = scale < 1.0
+                        ? shown.getScaledInstance((int) (shown.getWidth() * scale), (int) (shown.getHeight() * scale),
+                                java.awt.Image.SCALE_SMOOTH)
+                        : shown;
+                String caption = photo.caption == null || photo.caption.isBlank() ? "" : photo.caption;
+                String title = who + " · " + java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                        java.text.DateFormat.SHORT).format(new java.util.Date(photo.ts));
+                javax.swing.JLabel label = new javax.swing.JLabel(new javax.swing.ImageIcon(scaled));
+                // A caption is someone else's text: a label that never reads it as markup.
+                javax.swing.JLabel captionLabel = new javax.swing.JLabel(caption);
+                captionLabel.putClientProperty("html.disable", Boolean.TRUE);
+                javax.swing.JOptionPane.showMessageDialog(MainApplication.getMainFrame(),
+                        caption.isEmpty() ? label : new Object[] {label, captionLabel}, title,
+                        javax.swing.JOptionPane.PLAIN_MESSAGE);
+            });
+        });
+    }
+
+    /**
+     * Zooms to what the others are looking at: their views, else their edits, else their pointers.
+     * Does nothing if there is nothing to look at.
+     */
+    void fitToSession() {
+        if (MainApplication.getMap() == null) {
+            return;
+        }
+        Bounds fit = null;
+        for (Map.Entry<String, Bounds> e : state.views.entrySet()) {
+            LiveState.Peer p = state.peers.get(e.getKey());
+            if (!e.getKey().equals(state.self) && (p == null || p.online)) {
+                fit = union(fit, e.getValue());
+            }
+        }
+        if (fit == null) {
+            for (Map.Entry<String, Map<String, LiveState.Feature>> e : state.edits.entrySet()) {
+                if (e.getKey().equals(state.self)) {
+                    continue;
+                }
+                for (LiveState.Feature f : e.getValue().values()) {
+                    for (LatLon ll : f.coords) {
+                        fit = union(fit, new Bounds(ll));
+                    }
+                }
+            }
+        }
+        if (fit == null) {
+            for (Map.Entry<String, LiveState.Cursor> e : state.cursors.entrySet()) {
+                if (!e.getKey().equals(state.self)) {
+                    fit = union(fit, new Bounds(e.getValue().at));
+                }
+            }
+        }
+        if (fit != null) {
+            // A single point would zoom in as far as possible: always show a few hundred metres.
+            double pad = 0.0015;
+            fit.extend(new LatLon(Math.max(-90, fit.getMinLat() - pad), Math.max(-180, fit.getMinLon() - pad)));
+            fit.extend(new LatLon(Math.min(90, fit.getMaxLat() + pad), Math.min(180, fit.getMaxLon() + pad)));
+            MainApplication.getMap().mapView.zoomTo(fit);
+        }
+    }
+
+    private static Bounds union(Bounds a, Bounds b) {
+        if (a == null) {
+            return new Bounds(b);
+        }
+        a.extend(b.getMin());
+        a.extend(b.getMax());
+        return a;
+    }
+
+    /** Centres the map on a peer's shared location; false if they have none. */
+    public boolean locate(String peerId) {
+        LiveState.Location loc = state.locations.get(peerId);
+        if (loc == null || MainApplication.getMap() == null) {
+            return false;
+        }
+        MainApplication.getMap().mapView.zoomTo(loc.at);
+        return true;
     }
 
     /** Follows a peer's view (or stops, given {@code null} or the peer already followed). */
@@ -474,10 +811,6 @@ public final class LiveSession implements LiveConnection.Handler {
 
     private static void fire(LiveSession s, LiveState.Change change) {
         if (change != LiveState.Change.PEOPLE && change != LiveState.Change.CHAT && s.layer != null) {
-            s.layer.invalidate();
-        }
-        if (change == LiveState.Change.CHAT && s.layer != null) {
-            // Pinned messages are on the map.
             s.layer.invalidate();
         }
         for (Listener l : LISTENERS) {

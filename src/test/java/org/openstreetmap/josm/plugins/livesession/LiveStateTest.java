@@ -50,7 +50,7 @@ class LiveStateTest {
         assertTrue(f.isClosed());
         assertEquals(new LatLon(45, -93), f.coords.get(0));
         assertEquals("arrow", st.drawings.get("d-p1-1").kind);
-        assertEquals(new LatLon(45, -93), st.chat.get(0).at);
+        assertEquals("hi", st.chat.get(0).text);
         assertEquals(new LatLon(44.98, -93.26), st.cursors.get("p1").at);
         assertEquals(44.9, st.views.get("p1").getMinLat(), 1e-9);
         assertEquals(List.of("w12"), st.selections.get("p1"));
@@ -80,7 +80,6 @@ class LiveStateTest {
         assertEquals(LiveState.Change.CHAT, st.apply(msg("{'t':'chat','msg':{'id':'m2','from':'p2','ts':6,"
                 + "'text':'hello','at':null,'kind':'chat'}}")));
         assertEquals(2, st.chat.size());
-        assertNull(st.chat.get(1).at);
         st.apply(msg("{'t':'draw.clear','from':'p1','mine':true}"));
         assertTrue(st.drawings.isEmpty());
         assertEquals(LiveState.Change.ENDED, st.apply(msg("{'t':'session.end'}")));
@@ -95,5 +94,102 @@ class LiveStateTest {
         assertFalse(st.cursors.containsKey("p1"));
         st.apply(msg("{'t':'view','from':'p1','view':{'bbox':[1,2],'zoom':3}}"));
         assertEquals(44.9, st.views.get("p1").getMinLat(), 1e-9);
+    }
+
+    @Test
+    void photosComeFromWelcomeAndUpdates() {
+        LiveState st = new LiveState();
+        st.apply(msg("{'t':'welcome','self':'p2','photos':[{'id':'ph1','from':'p1','ts':5,'at':[-93,45],"
+                + "'caption':'door','w':10,'h':20},{'id':'bad','from':'p1','ts':5,'at':[999,0]}]}"));
+        assertEquals(1, st.photos.size());
+        assertEquals("door", st.photos.get("ph1").caption);
+        assertEquals(new LatLon(45, -93), st.photos.get("ph1").at);
+        assertEquals(LiveState.Change.MAP, st.apply(msg(
+                "{'t':'photo.add','photo':{'id':'ph2','from':null,'ts':6,'at':[1,2],'caption':null,'w':1,'h':1}}")));
+        assertNull(st.photos.get("ph2").from);
+        assertNull(st.photos.get("ph2").caption);
+        st.apply(msg("{'t':'photo.remove','id':'ph1','from':'p1'}"));
+        assertFalse(st.photos.containsKey("ph1"));
+        assertEquals("https://x.test/api/sessions/abcdefgh/photos/ph2?thumb",
+                SessionLink.parse("https://x.test/s/abcdefgh").get().photoUrl("ph2", true));
+    }
+
+    @Test
+    void sessionSettingsAndOwners() {
+        LiveState st = new LiveState();
+        st.apply(msg("{'t':'welcome','self':'p1','session':{'id':'x','title':'t','locked':true,'passcode':true},"
+                + "'peers':[{'id':'p1','name':'a','color':'#e6194b','host':true,'owner':true,'online':true},"
+                + "{'id':'p2','name':'b','color':'#3cb44b','host':false,'online':true},"
+                + "{'id':'p3','name':'c','color':'#4363d8','host':false,'online':false}]}"));
+        assertTrue(st.locked);
+        assertTrue(st.passcodeRequired);
+        assertTrue(st.selfIsHost());
+        assertTrue(st.peers.get("p1").owner);
+        assertFalse(st.peers.get("p2").owner);
+        assertEquals(1, st.othersOnline().size());
+        assertEquals("p2", st.othersOnline().get(0).id);
+        assertEquals(LiveState.Change.PEOPLE,
+                st.apply(msg("{'t':'session.settings','locked':false,'passcode':false}")));
+        assertFalse(st.locked);
+        assertFalse(st.passcodeRequired);
+        st.apply(msg("{'t':'peer','peer':{'id':'p2','name':'b','color':'#3cb44b','host':true,'online':true}}"));
+        assertTrue(st.peers.get("p2").host);
+    }
+
+    @Test
+    void aBannedPeerAndEverythingOfTheirsIsDropped() {
+        LiveState st = new LiveState();
+        st.apply(msg(WELCOME));
+        st.apply(msg("{'t':'photo.add','photo':{'id':'ph1','from':'p1','ts':1,'at':[1,2]}}"));
+        st.apply(msg("{'t':'cursor','from':'p1','at':[1,2]}"));
+        st.apply(msg("{'t':'location','from':'p1','loc':{'at':[1,2],'acc':null}}"));
+        assertEquals(LiveState.Change.ALL, st.apply(msg("{'t':'peer.banned','peer':'p1','from':'p2'}")));
+        assertFalse(st.peers.containsKey("p1"));
+        assertFalse(st.edits.containsKey("p1"));
+        assertFalse(st.cursors.containsKey("p1"));
+        assertFalse(st.locations.containsKey("p1"));
+        assertFalse(st.views.containsKey("p1"));
+        assertFalse(st.selections.containsKey("p1"));
+        assertTrue(st.drawings.isEmpty());
+        assertTrue(st.photos.isEmpty());
+        assertTrue(st.chat.isEmpty());
+        assertTrue(st.peers.containsKey("p2"));
+    }
+
+    @Test
+    void aPasscodeErrorIsNotShownAsAnError() {
+        LiveState st = new LiveState();
+        assertEquals(LiveState.Change.NOTHING,
+                st.apply(msg("{'t':'error','code':'passcode','message':'needs a passcode'}")));
+        assertNull(st.lastError);
+        assertEquals(LiveState.Change.PEOPLE, st.apply(msg("{'t':'error','code':'rate_limited','message':'slow'}")));
+        assertEquals("slow", st.lastError);
+    }
+
+    @Test
+    void aPeersColourCanChange() {
+        LiveState st = new LiveState();
+        st.apply(msg(WELCOME));
+        String same = "{'t':'peer','peer':{'id':'p1','name':'ian','color':'#e6194b','online':true}}";
+        assertEquals(LiveState.Change.PEOPLE, st.apply(msg(same)));
+        String changed = "{'t':'peer','peer':{'id':'p1','name':'ian','color':'#469990','online':true}}";
+        assertEquals(LiveState.Change.ALL, st.apply(msg(changed)));
+        assertEquals(java.awt.Color.decode("#469990"), st.colorOf("p1"));
+    }
+
+    @Test
+    void locationsComeAndGo() {
+        LiveState st = new LiveState();
+        st.apply(msg(WELCOME.replace("'selections'", "'locations':{'p1':{'at':[-93.1,45.1],'acc':12.5}},'selections'")));
+        assertEquals(new LatLon(45.1, -93.1), st.locations.get("p1").at);
+        assertEquals(12.5, st.locations.get("p1").acc, 1e-9);
+        st.apply(msg("{'t':'location','from':'p1','loc':{'at':[-93.2,45.2],'acc':null}}"));
+        assertEquals(new LatLon(45.2, -93.2), st.locations.get("p1").at);
+        assertTrue(Double.isNaN(st.locations.get("p1").acc));
+        st.apply(msg("{'t':'location','from':'p1','loc':null}"));
+        assertFalse(st.locations.containsKey("p1"));
+        st.apply(msg("{'t':'location','from':'p1','loc':{'at':[1,2],'acc':1}}"));
+        st.apply(msg("{'t':'peer','peer':{'id':'p1','name':'ian','color':'#e6194b','online':false}}"));
+        assertFalse(st.locations.containsKey("p1"));
     }
 }

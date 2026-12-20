@@ -25,8 +25,8 @@ public final class Protocol {
     private Protocol() {
     }
 
-    public static String hello(String name, String client, String key, String hostToken, int osmUserId,
-            String osmUserName) {
+    public static String hello(String name, String client, String key, String hostToken, String passcode,
+            int osmUserId, String osmUserName) {
         JsonObjectBuilder b = Json.createObjectBuilder()
                 .add("t", "hello")
                 .add("name", name)
@@ -35,6 +35,9 @@ public final class Protocol {
                 .add("editor", true);
         if (hostToken != null) {
             b.add("hostToken", hostToken);
+        }
+        if (passcode != null) {
+            b.add("passcode", passcode);
         }
         if (osmUserId > 0 && osmUserName != null) {
             b.add("osmUser", Json.createObjectBuilder().add("id", osmUserId).add("name", osmUserName));
@@ -66,11 +69,68 @@ public final class Protocol {
         return Json.createObjectBuilder().add("t", "select").add("ids", a).build().toString();
     }
 
-    public static String chat(String text, LatLon at) {
+    /** A host-only message that names one peer: {@code kick}, {@code ban}, {@code promote} or {@code demote}. */
+    public static String hostAction(String type, String peerId) {
+        return Json.createObjectBuilder().add("t", type).add("peer", peerId).build().toString();
+    }
+
+    /**
+     * A sketch for everyone to see. {@code id} must be {@code d-<own peer id>-<number>}; a stroke has 2 to
+     * 2000 points, an arrow 2, a pin 1 (with an optional label).
+     */
+    public static String drawAdd(String id, String kind, List<LatLon> coords, String colorHex, int width,
+            String label) {
+        JsonArrayBuilder points = Json.createArrayBuilder();
+        coords.forEach(ll -> points.add(position(ll)));
+        JsonObjectBuilder d = Json.createObjectBuilder()
+                .add("id", id)
+                .add("kind", kind)
+                .add("coords", points)
+                .add("color", colorHex)
+                .add("width", width);
+        if (label != null && !label.isBlank()) {
+            d.add("label", label.length() > 200 ? label.substring(0, 200) : label);
+        } else {
+            d.add("label", JsonValue.NULL);
+        }
+        return Json.createObjectBuilder().add("t", "draw.add").add("drawing", d).build().toString();
+    }
+
+    /** Removes one sketch: your own, or any if you are a host. */
+    public static String drawRemove(String id) {
+        return Json.createObjectBuilder().add("t", "draw.remove").add("id", id).build().toString();
+    }
+
+    /** Clears your own sketches, or (host only) everyone's. */
+    public static String drawClear(boolean mine) {
+        return Json.createObjectBuilder().add("t", "draw.clear").add("mine", mine).build().toString();
+    }
+
+    /** Removes a photo: your own, or any if you are a host. */
+    public static String photoRemove(String id) {
+        return Json.createObjectBuilder().add("t", "photo.remove").add("id", id).build().toString();
+    }
+
+    /** Announces an upload to the session; follow it with the new set of edits. */
+    public static String uploaded(long changeset, int count) {
+        return Json.createObjectBuilder().add("t", "uploaded").add("changeset", changeset).add("count", count)
+                .build().toString();
+    }
+
+    /** Ends the session for everyone (host only). */
+    public static String end() {
+        return Json.createObjectBuilder().add("t", "end").build().toString();
+    }
+
+    /** Locks or unlocks the session to newcomers (host only). */
+    public static String lock(boolean locked) {
+        return Json.createObjectBuilder().add("t", "session.set").add("locked", locked).build().toString();
+    }
+
+    public static String chat(String text) {
         return Json.createObjectBuilder()
                 .add("t", "chat")
                 .add("text", text)
-                .add("at", at == null ? JsonValue.NULL : position(at).build())
                 .build().toString();
     }
 

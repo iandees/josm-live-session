@@ -23,7 +23,7 @@ import org.openstreetmap.josm.data.coor.LatLon;
 /**
  * Two clients in one session on a real server. Runs only with
  * {@code LIVE_SESSION_TEST_SERVER} set, e.g. {@code http://127.0.0.1:8787} for
- * {@code npm run dev} in osm-gpui's {@code workers/live}.
+ * {@code npm run dev} in a checkout of osm-live.
  */
 @EnabledIfEnvironmentVariable(named = "LIVE_SESSION_TEST_SERVER", matches = ".+")
 class LiveConnectionIT {
@@ -34,7 +34,7 @@ class LiveConnectionIT {
 
         Client(SessionLink link, String name, String key) {
             connection = new LiveConnection(URI.create(link.wsUrl()),
-                    () -> Protocol.hello(name, "josm/test", key, null, 0, null), this);
+                    () -> Protocol.hello(name, "josm/test", key, null, null, 0, null), this);
         }
 
         @Override
@@ -99,7 +99,7 @@ class LiveConnectionIT {
             a.connection.send(Protocol.cursor(new LatLon(45, -93)));
             assertEquals(welcomeA.getString("self"), b.next("cursor").getString("from"));
 
-            b.connection.send(Protocol.chat("hello from bob", new LatLon(45, -93)));
+            b.connection.send(Protocol.chat("hello from bob"));
             JsonObject chat = a.next("chat");
             assertEquals("hello from bob", chat.getJsonObject("msg").getString("text"));
 

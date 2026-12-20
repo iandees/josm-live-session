@@ -23,7 +23,37 @@ import org.openstreetmap.josm.tools.Logging;
 final class LiveConnection implements WebSocket.Listener {
     /** Connection states, for the UI. */
     enum Status {
-        CONNECTING, CONNECTED, RECONNECTING, ENDED, NOT_FOUND, CLOSED
+        CONNECTING, CONNECTED, RECONNECTING, ENDED, NOT_FOUND, CLOSED,
+        /** The passcode is missing or wrong; {@link #reconnect} once there is another to try. */
+        PASSCODE,
+        /** Removed by the host (4002). Never retried. */
+        REMOVED,
+        /** The session is locked (4004). Never retried. */
+        LOCKED,
+        /** The session is full (4005). Never retried. */
+        FULL,
+        /** We sent too fast (4008). Never retried. */
+        TOO_FAST
+    }
+
+    /** What a close code means, or {@code null} when the connection should just be retried. */
+    static Status statusForClose(int code) {
+        switch (code) {
+            case 4001:
+                return Status.ENDED;
+            case 4002:
+                return Status.REMOVED;
+            case 4003:
+                return Status.PASSCODE;
+            case 4004:
+                return Status.LOCKED;
+            case 4005:
+                return Status.FULL;
+            case 4008:
+                return Status.TOO_FAST;
+            default:
+                return null;
+        }
     }
 
     /** What the session hears from the connection. */
@@ -52,6 +82,8 @@ final class LiveConnection implements WebSocket.Listener {
     private final StringBuilder partial = new StringBuilder();
     private long backoff = MIN_BACKOFF_MS;
     private boolean closed;
+    /** Waiting for the user (a passcode), not for the backoff. */
+    private boolean paused;
     private ScheduledFuture<?> keepalive;
 
     LiveConnection(URI uri, Supplier<String> hello, Handler handler) {
@@ -94,7 +126,7 @@ final class LiveConnection implements WebSocket.Listener {
     private void retry() {
         long wait;
         synchronized (this) {
-            if (closed) {
+            if (closed || paused) {
                 return;
             }
             socket = null;
@@ -205,12 +237,35 @@ final class LiveConnection implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onClose(WebSocket ws, int code, String reason) {
-        if (code == 4001) {
-            finish(Status.ENDED);
+        Status status = statusForClose(code);
+        if (status == Status.PASSCODE) {
+            pause();
+            handler.onStatus(Status.PASSCODE);
+        } else if (status != null) {
+            finish(status);
         } else {
             retry();
         }
         return null;
+    }
+
+    /** Stops reconnecting until {@link #reconnect}, without closing for good. */
+    private synchronized void pause() {
+        paused = true;
+        socket = null;
+        if (keepalive != null) {
+            keepalive.cancel(false);
+        }
+    }
+
+    /** Connects again now, for instance after the user supplied a passcode. */
+    void reconnect() {
+        synchronized (this) {
+            backoff = MIN_BACKOFF_MS;
+            paused = false;
+        }
+        handler.onStatus(Status.CONNECTING);
+        connect();
     }
 
     @Override

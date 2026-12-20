@@ -20,7 +20,7 @@ import org.openstreetmap.josm.data.osm.Way;
 
 /**
  * Turns a data set's unuploaded changes into the protocol's edit features (see "Edits" in
- * {@code docs/live-sessions.md} of osm-gpui), and works out what changed since the last ones sent.
+ * {@code PROTOCOL.md} of osm-live), and works out what changed since the last ones sent.
  */
 public final class EditFeatures {
     private EditFeatures() {

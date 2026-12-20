@@ -18,15 +18,33 @@ import org.openstreetmap.josm.data.coor.LatLon;
 class ProtocolTest {
     @Test
     void helloCarriesTheIdentity() {
-        JsonObject h = Protocol.parse(Protocol.hello("ian", "josm/19678", "k".repeat(32), "tok", 42, "iandees"));
+        JsonObject h = Protocol.parse(Protocol.hello("ian", "josm/19678", "k".repeat(32), "tok", "s3cret", 42, "iandees"));
         assertEquals("hello", h.getString("t"));
         assertTrue(h.getBoolean("editor"));
         assertEquals("tok", h.getString("hostToken"));
+        assertEquals("s3cret", h.getString("passcode"));
         assertEquals(42, h.getJsonObject("osmUser").getInt("id"));
 
-        JsonObject anon = Protocol.parse(Protocol.hello("ian", "josm/19678", "k".repeat(32), null, 0, null));
+        JsonObject anon = Protocol.parse(Protocol.hello("ian", "josm/19678", "k".repeat(32), null, null, 0, null));
         assertFalse(anon.containsKey("hostToken"));
+        assertFalse(anon.containsKey("passcode"));
         assertFalse(anon.containsKey("osmUser"));
+    }
+
+    @Test
+    void hostMessages() {
+        JsonObject kick = Protocol.parse(Protocol.hostAction("kick", "p3"));
+        assertEquals("kick", kick.getString("t"));
+        assertEquals("p3", kick.getString("peer"));
+        assertEquals("end", Protocol.parse(Protocol.end()).getString("t"));
+        JsonObject up = Protocol.parse(Protocol.uploaded(123456789012L, 42));
+        assertEquals("uploaded", up.getString("t"));
+        assertEquals(123456789012L, up.getJsonNumber("changeset").longValue());
+        assertEquals(42, up.getInt("count"));
+        JsonObject lock = Protocol.parse(Protocol.lock(true));
+        assertEquals("session.set", lock.getString("t"));
+        assertTrue(lock.getBoolean("locked"));
+        assertFalse(lock.containsKey("passcode"));
     }
 
     @Test
@@ -39,8 +57,9 @@ class ProtocolTest {
         assertEquals("[-94.0,44.0,-93.0,45.0]", v.getJsonObject("view").getJsonArray("bbox").toString());
         assertEquals(15.12, v.getJsonObject("view").getJsonNumber("zoom").doubleValue());
 
-        JsonObject chat = Protocol.parse(Protocol.chat("hi", null));
-        assertTrue(chat.isNull("at"));
+        JsonObject chat = Protocol.parse(Protocol.chat("hi"));
+        assertEquals("hi", chat.getString("text"));
+        assertFalse(chat.containsKey("at"));
     }
 
     @Test

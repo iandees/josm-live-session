@@ -32,9 +32,12 @@ public final class LiveState {
         public final String client;
         public final boolean editor;
         public final boolean host;
+        /** The host who started the session; the only one who can demote hosts. */
+        public final boolean owner;
         public final boolean online;
 
         Peer(JsonObject o) {
+            owner = o.getBoolean("owner", false);
             id = o.getString("id", "?");
             name = o.getString("name", "?");
             color = parseColor(o.getString("color", "#888888"));
@@ -121,8 +124,6 @@ public final class LiveState {
         public final String from;
         public final long ts;
         public final String text;
-        /** Where it is pinned, or {@code null}. */
-        public final LatLon at;
         /** {@code chat} or {@code uploaded}. */
         public final String kind;
 
@@ -132,8 +133,6 @@ public final class LiveState {
             JsonValue t = o.get("ts");
             ts = t instanceof JsonNumber ? ((JsonNumber) t).longValue() : System.currentTimeMillis();
             text = o.getString("text", "");
-            JsonValue a = o.get("at");
-            at = a instanceof JsonArray ? position((JsonArray) a) : null;
             kind = o.getString("kind", "chat");
         }
     }
@@ -149,6 +148,64 @@ public final class LiveState {
         }
     }
 
+    /** A photo pinned to the map. */
+    public static final class Photo {
+        public final String id;
+        /** The poster's peer id, or {@code null} once the server has aged the poster out. */
+        public final String from;
+        public final long ts;
+        public final LatLon at;
+        public final String caption;
+
+        private Photo(JsonObject o, LatLon at) {
+            id = o.getString("id", "");
+            JsonValue f = o.get("from");
+            from = f instanceof JsonString ? ((JsonString) f).getString() : null;
+            JsonValue t = o.get("ts");
+            ts = t instanceof JsonNumber ? ((JsonNumber) t).longValue() : 0;
+            this.at = at;
+            JsonValue c = o.get("caption");
+            caption = c instanceof JsonString ? ((JsonString) c).getString() : null;
+        }
+
+        /** The photo, or {@code null} when it has no id or place. */
+        static Photo parse(JsonValue v) {
+            if (!(v instanceof JsonObject)) {
+                return null;
+            }
+            JsonObject o = (JsonObject) v;
+            JsonValue a = o.get("at");
+            LatLon ll = a instanceof JsonArray ? position((JsonArray) a) : null;
+            return ll == null || o.getString("id", "").isEmpty() ? null : new Photo(o, ll);
+        }
+    }
+
+    /** A person's shared device location. */
+    public static final class Location {
+        public final LatLon at;
+        /** Accuracy in metres, or {@code NaN} when unknown. */
+        public final double acc;
+
+        Location(LatLon at, double acc) {
+            this.at = at;
+            this.acc = acc;
+        }
+
+        static Location parse(JsonValue v) {
+            if (!(v instanceof JsonObject)) {
+                return null;
+            }
+            JsonObject o = (JsonObject) v;
+            JsonValue a = o.get("at");
+            LatLon ll = a instanceof JsonArray ? position((JsonArray) a) : null;
+            if (ll == null) {
+                return null;
+            }
+            JsonValue acc = o.get("acc");
+            return new Location(ll, acc instanceof JsonNumber ? ((JsonNumber) acc).doubleValue() : Double.NaN);
+        }
+    }
+
     /** What a message changed, so the UI can redraw only what it must. */
     public enum Change {
         NOTHING, MAP, PEOPLE, CHAT, ALL, ENDED
@@ -157,9 +214,15 @@ public final class LiveState {
     /** This client's peer id, once welcomed. */
     public String self;
     public String title = "";
+    /** Whether newcomers are refused. */
+    public boolean locked;
+    /** Whether newcomers need a passcode. */
+    public boolean passcodeRequired;
     public final Map<String, Peer> peers = new LinkedHashMap<>();
     public final Map<String, Map<String, Feature>> edits = new LinkedHashMap<>();
     public final Map<String, Cursor> cursors = new LinkedHashMap<>();
+    public final Map<String, Location> locations = new LinkedHashMap<>();
+    public final Map<String, Photo> photos = new LinkedHashMap<>();
     public final Map<String, Bounds> views = new LinkedHashMap<>();
     public final Map<String, List<String>> selections = new LinkedHashMap<>();
     public final Map<String, Drawing> drawings = new LinkedHashMap<>();
@@ -179,12 +242,50 @@ public final class LiveState {
                 JsonObject p = objectOrNull(m, "peer");
                 if (p != null) {
                     Peer peer = new Peer(p);
-                    peers.put(peer.id, peer);
+                    Peer old = peers.put(peer.id, peer);
                     if (!peer.online) {
                         cursors.remove(peer.id);
+                        locations.remove(peer.id);
+                    }
+                    if (old != null && !old.color.equals(peer.color)) {
+                        // Their pointer, edits and location are drawn in the new colour.
+                        return Change.ALL;
                     }
                 }
                 return Change.PEOPLE;
+            }
+            case "session.settings":
+                locked = m.getBoolean("locked", locked);
+                passcodeRequired = m.getBoolean("passcode", passcodeRequired);
+                return Change.PEOPLE;
+            case "peer.banned": {
+                String gone = m.getString("peer", null);
+                if (gone == null) {
+                    return Change.NOTHING;
+                }
+                // Everything of theirs goes with them.
+                peers.remove(gone);
+                edits.remove(gone);
+                cursors.remove(gone);
+                locations.remove(gone);
+                views.remove(gone);
+                selections.remove(gone);
+                drawings.values().removeIf(d -> gone.equals(d.from));
+                photos.values().removeIf(p -> gone.equals(p.from));
+                chat.removeIf(c -> gone.equals(c.from));
+                return Change.ALL;
+            }
+            case "location": {
+                if (from == null) {
+                    return Change.NOTHING;
+                }
+                Location loc = Location.parse(m.get("loc"));
+                if (loc == null) {
+                    locations.remove(from);
+                } else {
+                    locations.put(from, loc);
+                }
+                return Change.MAP;
             }
             case "cursor": {
                 if (from == null) {
@@ -265,6 +366,16 @@ public final class LiveState {
                 }
                 return Change.MAP;
             }
+            case "photo.add": {
+                Photo p = Photo.parse(m.get("photo"));
+                if (p != null) {
+                    photos.put(p.id, p);
+                }
+                return Change.MAP;
+            }
+            case "photo.remove":
+                photos.remove(m.getString("id", ""));
+                return Change.MAP;
             case "draw.remove":
                 drawings.remove(m.getString("id", ""));
                 return Change.MAP;
@@ -276,6 +387,10 @@ public final class LiveState {
                 }
                 return Change.MAP;
             case "error":
+                if ("passcode".equals(m.getString("code", ""))) {
+                    // The close that follows is handled by the connection, which asks for the passcode.
+                    return Change.NOTHING;
+                }
                 lastError = m.getString("message", m.getString("code", "error"));
                 return Change.PEOPLE;
             case "session.end":
@@ -291,6 +406,8 @@ public final class LiveState {
         JsonObject session = objectOrNull(m, "session");
         if (session != null) {
             title = session.getString("title", "");
+            locked = session.getBoolean("locked", false);
+            passcodeRequired = session.getBoolean("passcode", false);
         }
         peers.clear();
         JsonValue ps = m.get("peers");
@@ -337,6 +454,26 @@ public final class LiveState {
                 }
             }
         }
+        photos.clear();
+        JsonValue ph = m.get("photos");
+        if (ph instanceof JsonArray) {
+            for (JsonValue v : (JsonArray) ph) {
+                Photo p = Photo.parse(v);
+                if (p != null) {
+                    photos.put(p.id, p);
+                }
+            }
+        }
+        locations.clear();
+        JsonObject locs = objectOrNull(m, "locations");
+        if (locs != null) {
+            locs.forEach((peer, v) -> {
+                Location loc = Location.parse(v);
+                if (loc != null) {
+                    locations.put(peer, loc);
+                }
+            });
+        }
         cursors.clear();
         JsonObject cur = objectOrNull(m, "cursors");
         if (cur != null) {
@@ -374,6 +511,23 @@ public final class LiveState {
         if (chat.size() > CHAT_LIMIT) {
             chat.subList(0, chat.size() - CHAT_LIMIT).clear();
         }
+    }
+
+    /** Whether this client is a host of the session. */
+    public boolean selfIsHost() {
+        Peer me = self == null ? null : peers.get(self);
+        return me != null && me.host;
+    }
+
+    /** The other people who are here now. */
+    public List<Peer> othersOnline() {
+        List<Peer> out = new ArrayList<>();
+        for (Peer p : peers.values()) {
+            if (p.online && !p.id.equals(self)) {
+                out.add(p);
+            }
+        }
+        return out;
     }
 
     /** The peer's name, or "someone". */

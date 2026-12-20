@@ -16,6 +16,8 @@ import java.awt.geom.AffineTransform;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.Point2D;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.awt.geom.RoundRectangle2D;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +27,12 @@ import javax.swing.Icon;
 
 import org.openstreetmap.josm.data.Bounds;
 import org.openstreetmap.josm.data.coor.LatLon;
+import org.openstreetmap.josm.data.osm.DataSet;
+import org.openstreetmap.josm.data.osm.Node;
+import org.openstreetmap.josm.data.osm.OsmPrimitiveType;
+import org.openstreetmap.josm.data.osm.Way;
 import org.openstreetmap.josm.data.osm.visitor.BoundingXYVisitor;
+import org.openstreetmap.josm.gui.MainApplication;
 import org.openstreetmap.josm.gui.MapView;
 import org.openstreetmap.josm.gui.dialogs.LayerListDialog;
 import org.openstreetmap.josm.gui.dialogs.LayerListPopup;
@@ -34,13 +41,11 @@ import org.openstreetmap.josm.tools.ImageProvider;
 
 /**
  * Draws a session's other people on the map: their unuploaded edits in their colour, their
- * pointers, sketches and pinned chat. Nothing here is OSM data.
+ * pointers, sketches, photos and locations. Nothing here is OSM data.
  */
 public class LiveLayer extends Layer {
     /** Pointers not moved for this long fade out. */
     static final long POINTER_FADE_MS = 20_000;
-    /** Pinned chat messages shown. */
-    static final int PINNED_SHOWN = 30;
     private static final Color DELETED = new Color(0xe5383b);
     private static final float[] DASH = {8f, 6f};
 
@@ -70,16 +75,19 @@ public class LiveLayer extends Layer {
             }
         }
 
+        paintSelections(g, mv, st);
+
         for (LiveState.Drawing d : st.drawings.values()) {
             paintDrawing(g, mv, d);
         }
 
-        int pinned = 0;
-        for (int i = st.chat.size() - 1; i >= 0 && pinned < PINNED_SHOWN; i--) {
-            LiveState.ChatMessage m = st.chat.get(i);
-            if (m.at != null) {
-                pinned++;
-                paintBubble(g, mv, m.at, st.nameOf(m.from) + ": " + truncate(m.text, 80), st.colorOf(m.from));
+        for (LiveState.Photo p : st.photos.values()) {
+            paintCamera(g, mv.getPoint2D(p.at), st.colorOf(p.from));
+        }
+
+        for (Map.Entry<String, LiveState.Location> e : st.locations.entrySet()) {
+            if (!e.getKey().equals(st.self)) {
+                paintLocation(g, mv, e.getValue(), st.nameOf(e.getKey()), st.colorOf(e.getKey()));
             }
         }
 
@@ -100,6 +108,81 @@ public class LiveLayer extends Layer {
 
         g.setStroke(oldStroke);
         g.setComposite(oldComposite);
+    }
+
+    /** A halo round what each other person has selected, in their colour. */
+    private static void paintSelections(Graphics2D g, MapView mv, LiveState st) {
+        DataSet ds = MainApplication.getLayerManager().getEditDataSet();
+        for (Map.Entry<String, List<String>> e : st.selections.entrySet()) {
+            LiveState.Peer who = st.peers.get(e.getKey());
+            if (e.getKey().equals(st.self) || e.getValue().isEmpty() || (who != null && !who.online)) {
+                continue;
+            }
+            Color c = st.colorOf(e.getKey());
+            Map<String, LiveState.Feature> theirEdits = st.edits.getOrDefault(e.getKey(), Map.of());
+            // A person selects a handful of things; stop well before it gets silly.
+            int drawn = 0;
+            for (String key : e.getValue()) {
+                if (drawn++ >= 200) {
+                    break;
+                }
+                List<LatLon> coords = selectedCoords(key, theirEdits, ds);
+                if (coords.isEmpty()) {
+                    continue;
+                }
+                if (coords.size() == 1) {
+                    Point2D p = mv.getPoint2D(coords.get(0));
+                    g.setColor(withAlpha(c, 0x90));
+                    g.setStroke(new BasicStroke(3f));
+                    g.draw(new Ellipse2D.Double(p.getX() - 9, p.getY() - 9, 18, 18));
+                } else {
+                    g.setColor(withAlpha(c, 0x70));
+                    g.setStroke(new BasicStroke(9f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g.draw(path(mv, coords));
+                }
+            }
+        }
+    }
+
+    /** Where a selected element is: from the sender's own edits, else from our data when it has a real id. */
+    static List<LatLon> selectedCoords(String key, Map<String, LiveState.Feature> theirEdits, DataSet ds) {
+        LiveState.Feature f = theirEdits.get(key);
+        if (f != null) {
+            return f.coords;
+        }
+        if (ds == null || key.length() < 2) {
+            return List.of();
+        }
+        long id;
+        try {
+            id = Long.parseLong(key.substring(1));
+        } catch (NumberFormatException ex) {
+            return List.of();
+        }
+        if (id <= 0) {
+            // A new object only exists on its creator's side.
+            return List.of();
+        }
+        switch (key.charAt(0)) {
+            case 'n': {
+                Node n = (Node) ds.getPrimitiveById(id, OsmPrimitiveType.NODE);
+                return n != null && n.isLatLonKnown() ? List.of(n.getCoor()) : List.of();
+            }
+            case 'w': {
+                Way w = (Way) ds.getPrimitiveById(id, OsmPrimitiveType.WAY);
+                List<LatLon> out = new java.util.ArrayList<>();
+                if (w != null) {
+                    for (Node n : w.getNodes()) {
+                        if (n.isLatLonKnown()) {
+                            out.add(n.getCoor());
+                        }
+                    }
+                }
+                return out;
+            }
+            default:
+                return List.of();
+        }
     }
 
     private static void paintFeature(Graphics2D g, MapView mv, LiveState.Feature f, Color peer) {
@@ -183,6 +266,125 @@ public class LiveLayer extends Layer {
         }
     }
 
+    /** Half the camera marker's width, which is also how close a click must be. */
+    private static final double CAMERA_R = 12;
+
+    /** A camera in the poster's colour, with its base at {@code p}. */
+    private static void paintCamera(Graphics2D g, Point2D p, Color c) {
+        double x = p.getX() - CAMERA_R;
+        double y = p.getY() - 2 * CAMERA_R + 2;
+        RoundRectangle2D body = new RoundRectangle2D.Double(x, y + 4, 2 * CAMERA_R, 2 * CAMERA_R - 8, 6, 6);
+        g.setColor(Color.WHITE);
+        g.setStroke(new BasicStroke(4f));
+        g.draw(body);
+        g.setColor(c);
+        g.fill(new RoundRectangle2D.Double(p.getX() - 5, y, 10, 6, 3, 3));
+        g.fill(body);
+        g.setColor(Color.WHITE);
+        g.fill(new Ellipse2D.Double(p.getX() - 5.5, y + CAMERA_R - 2.5, 11, 11));
+        g.setColor(c.darker());
+        g.fill(new Ellipse2D.Double(p.getX() - 3, y + CAMERA_R, 6, 6));
+    }
+
+    private final MouseAdapter photoClicks = new MouseAdapter() {
+        @Override
+        public void mouseClicked(MouseEvent e) {
+            if (e.getButton() != MouseEvent.BUTTON1 || e.getClickCount() != 1 || !isVisible()) {
+                return;
+            }
+            LiveState.Photo hit = photoAt(e);
+            if (hit != null) {
+                session.showPhoto(hit);
+                e.consume();
+            }
+        }
+
+        @Override
+        public void mousePressed(MouseEvent e) {
+            popup(e);
+        }
+
+        @Override
+        public void mouseReleased(MouseEvent e) {
+            popup(e);
+        }
+
+        /** Right-click on a photo: remove it, if it is ours or we are a host. */
+        private void popup(MouseEvent e) {
+            if (!e.isPopupTrigger() || !isVisible()) {
+                return;
+            }
+            LiveState.Photo hit = photoAt(e);
+            if (hit == null || !session.mayRemove(hit.from)) {
+                return;
+            }
+            javax.swing.JPopupMenu menu = new javax.swing.JPopupMenu();
+            menu.add(tr("Remove this photo")).addActionListener(a -> session.removePhoto(hit.id));
+            menu.show(e.getComponent(), e.getX(), e.getY());
+            e.consume();
+        }
+    };
+
+    /** The photo marker under the pointer, if any. */
+    private LiveState.Photo photoAt(MouseEvent e) {
+        MapView mv = MainApplication.getMap() == null ? null : MainApplication.getMap().mapView;
+        if (mv == null) {
+            return null;
+        }
+        LiveState.Photo hit = null;
+        double best = Double.MAX_VALUE;
+        for (LiveState.Photo p : session.state.photos.values()) {
+            Point2D at = mv.getPoint2D(p.at);
+            // The marker sits above its point.
+            double d = Math.hypot(e.getX() - at.getX(), e.getY() - (at.getY() - CAMERA_R));
+            if (d <= CAMERA_R && d < best) {
+                hit = p;
+                best = d;
+            }
+        }
+        return hit;
+    }
+
+    @Override
+    public void hookUpMapView() {
+        MapView mv = MainApplication.getMap().mapView;
+        mv.addMouseListener(photoClicks);
+    }
+
+    @Override
+    public void destroy() {
+        if (MainApplication.getMap() != null) {
+            MainApplication.getMap().mapView.removeMouseListener(photoClicks);
+        }
+        super.destroy();
+    }
+
+    /** A device location: a dot with a white ring, a name tag, and a ring as wide as the accuracy. */
+    private static void paintLocation(Graphics2D g, MapView mv, LiveState.Location loc, String name, Color c) {
+        Point2D p = mv.getPoint2D(loc.at);
+        if (!Double.isNaN(loc.acc) && loc.acc > 3) {
+            // Metres to pixels at this latitude.
+            LatLon east = new LatLon(loc.at.lat(), loc.at.lon() + 0.001);
+            double metersPerDegree = loc.at.greatCircleDistance(east) / 0.001;
+            double pxPerDegree = mv.getPoint2D(east).distance(p) / 0.001;
+            double r = loc.acc / metersPerDegree * pxPerDegree;
+            if (r > 8) {
+                Ellipse2D ring = new Ellipse2D.Double(p.getX() - r, p.getY() - r, 2 * r, 2 * r);
+                g.setColor(withAlpha(c, 0x30));
+                g.fill(ring);
+                g.setColor(withAlpha(c, 0x90));
+                g.setStroke(new BasicStroke(1.5f));
+                g.draw(ring);
+            }
+        }
+        Ellipse2D dot = new Ellipse2D.Double(p.getX() - 7, p.getY() - 7, 14, 14);
+        g.setColor(Color.WHITE);
+        g.fill(dot);
+        g.setColor(c);
+        g.fill(new Ellipse2D.Double(p.getX() - 5, p.getY() - 5, 10, 10));
+        paintTag(g, p.getX() + 10, p.getY() - 8, name, c);
+    }
+
     private static void paintPointer(Graphics2D g, Point2D p, String name, Color c) {
         Path2D arrow = new Path2D.Double();
         arrow.moveTo(0, 0);
@@ -214,35 +416,6 @@ public class LiveLayer extends Layer {
         g.fill(new RoundRectangle2D.Double(x, y, w, h, 8, 8));
         g.setColor(readableOn(bg));
         g.drawString(text, (float) x + 5, (float) y + 2 + fm.getAscent());
-        g.setFont(old);
-    }
-
-    private static void paintBubble(Graphics2D g, MapView mv, LatLon at, String text, Color c) {
-        Point2D p = mv.getPoint2D(at);
-        Font old = g.getFont();
-        g.setFont(old.deriveFont(12f));
-        FontMetrics fm = g.getFontMetrics();
-        int w = fm.stringWidth(text) + 14;
-        int h = fm.getHeight() + 8;
-        double x = p.getX() - 10;
-        double y = p.getY() - h - 8;
-        Path2D tail = new Path2D.Double();
-        tail.moveTo(p.getX(), p.getY());
-        tail.lineTo(p.getX() - 2, y + h);
-        tail.lineTo(p.getX() + 8, y + h);
-        tail.closePath();
-        g.setColor(new Color(0, 0, 0, 50));
-        g.fill(new RoundRectangle2D.Double(x + 1, y + 2, w, h, 10, 10));
-        g.setColor(Color.WHITE);
-        g.fill(new RoundRectangle2D.Double(x, y, w, h, 10, 10));
-        g.fill(tail);
-        g.setColor(c);
-        g.setStroke(new BasicStroke(2f));
-        g.draw(new RoundRectangle2D.Double(x, y, w, h, 10, 10));
-        g.setColor(new Color(0x222222));
-        g.drawString(text, (float) x + 7, (float) y + 4 + fm.getAscent());
-        g.setColor(c);
-        g.fill(new Ellipse2D.Double(p.getX() - 3, p.getY() - 3, 6, 6));
         g.setFont(old);
     }
 

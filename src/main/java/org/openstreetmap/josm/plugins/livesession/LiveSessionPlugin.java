@@ -22,7 +22,10 @@ public class LiveSessionPlugin extends Plugin {
     static LiveActions.Start start;
     static LiveActions.Join join;
     static LiveActions.CopyLink copyLink;
+    static LiveActions.Share share;
     static LiveActions.Leave leave;
+    /** The sketch tool of the current map frame, or {@code null} before there is one. */
+    static SketchMode sketch;
 
     public LiveSessionPlugin(PluginInformation info) {
         super(info);
@@ -31,6 +34,7 @@ public class LiveSessionPlugin extends Plugin {
         start = new LiveActions.Start();
         join = new LiveActions.Join();
         copyLink = new LiveActions.CopyLink();
+        share = new LiveActions.Share();
         leave = new LiveActions.Leave();
 
         MainMenu menu = MainApplication.getMenu();
@@ -40,6 +44,7 @@ public class LiveSessionPlugin extends Plugin {
             sub.add(new JMenuItem(start));
             sub.add(new JMenuItem(join));
             sub.add(new JMenuItem(copyLink));
+            sub.add(new JMenuItem(share));
             sub.add(new JMenuItem(leave));
             menu.toolsMenu.addSeparator();
             menu.toolsMenu.add(sub);
@@ -53,6 +58,8 @@ public class LiveSessionPlugin extends Plugin {
     public void mapFrameInitialized(MapFrame oldFrame, MapFrame newFrame) {
         if (newFrame != null) {
             newFrame.addToggleDialog(new LiveSessionDialog());
+            sketch = new SketchMode();
+            newFrame.addMapMode(new org.openstreetmap.josm.gui.IconToggleButton(sketch));
             LiveSession s = LiveSession.current();
             if (s != null) {
                 s.attachMap();
